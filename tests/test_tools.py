@@ -23,10 +23,17 @@ from developer_velocity_suite.tools.repo_health_dashboard import execute_repo_he
 
 
 def test_tool_01_git_activity(tmp_path):
-    # Test on parent repos dir which is a git repo or directory
-    res = execute_git_repo_activity_analyzer(repo_path=".")
-    assert res["status"] in ("success", "failed")
-    assert "commits_analyzed" in res
+    # Test on a temporary git repo
+    repo_dir = tmp_path / "test_repo"
+    repo_dir.mkdir()
+    os.system(f"git -C \"{repo_dir}\" init -b main && git -C \"{repo_dir}\" config user.name Test && git -C \"{repo_dir}\" config user.email test@test.com")
+    dummy = repo_dir / "file.txt"
+    dummy.write_text("initial commit", encoding="utf-8")
+    os.system(f"git -C \"{repo_dir}\" add . && git -C \"{repo_dir}\" commit -m \"feat: initial\"")
+
+    res = execute_git_repo_activity_analyzer(repo_path=str(repo_dir))
+    assert res["status"] == "success"
+    assert res["commits_analyzed"] >= 1
 
 
 def test_tool_02_env_vault(tmp_path):
