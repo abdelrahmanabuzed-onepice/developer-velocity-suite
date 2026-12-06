@@ -1,0 +1,166 @@
+"""Shared privacy and secret-scrubbing helpers for developer_velocity_suite."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from urllib.parse import urlsplit
+
+_LOCAL_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+_IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+_IPV6_RE = re.compile(
+    r"(?<![A-Za-z0-9:])"
+    r"((?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:\.\d{1,3}){0,3}|::ffff:\d{1,3}(?:\.\d{1,3}){3})"
+    r"(?![A-Za-z0-9:])"
+)
+_URL_RE = re.compile(
+    r"\b((?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|smtps?|socks[45]h?)://[^\s'\"<>]+)",
+    re.IGNORECASE,
+)
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,18}://)([^/\s@?#]+@)")
+_AUTH_HEADER_RE = re.compile(
+    r"(\b(?:Authorization|Proxy-Authorization|X-Api-Key|Api-Key)\s*:\s*(?:Bearer|Basic|Token)?\s*|(?:\b(?:Bearer|Token)\s+))(?!\[REDACTED\b)([A-Za-z0-9._~+/=-]{8,})",
+    re.IGNORECASE,
+)
+_WIN_USER_PATH_RE = re.compile(
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!Public(?:[\\/]|$)|Default(?:[\\/]|$)|All Users(?:[\\/]|$)|\[REDACTED-USER\])([^\\/:*?\"<>|\r\n]+)",
+    re.IGNORECASE,
+)
+
+SECRET_VALUE_RE = re.compile(
+    r"(?:"
+    r"AQ\.[A-Za-z0-9_-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|gsk_[A-Za-z0-9]{16,}"
+    r"|pplx-[A-Za-z0-9]{16,}"
+    r"|nvapi-[A-Za-z0-9_-]{16,}"
+    r"|hf_[A-Za-z0-9]{16,}"
+    r"|csk-[A-Za-z0-9_-]{16,}"
+    r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{12,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|smtps?|socks[45]h?)://[^:@/\s]+:[^@/\s]+@"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_local_ip(candidate: str) -> bool:
+    """Return True if candidate parses as an explicitly allowed local/loopback IP."""
+    clean = candidate.strip()
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return any(addr in net for net in _LOCAL_NETS)
+
+
+def redact_target_ip(target: str) -> str:
+    """Mask raw public IP literals while keeping hostnames and local IPs intact."""
+    clean = target.strip()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    try:
+        ipaddress.ip_address(clean.split("%", 1)[0])
+    except ValueError:
+        return target
+    return target if is_local_ip(clean) else "[REDACTED-IP]"
+
+
+def is_public_ip(candidate: str) -> bool:
+    """Return True if candidate parses as a valid public IPv4 or IPv6 address."""
+    clean = candidate.strip()
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return not any(addr in net for net in _LOCAL_NETS)
+
+
+def redact_public_ips(text: str) -> str:
+    """Replace public IPv4 and IPv6 literals with [REDACTED-IP], keeping local CIDRs intact."""
+    if not text:
+        return text
+
+    def _sub_v6(match: re.Match[str]) -> str:
+        candidate = match.group(1)
+        if candidate.count(":") < 2:
+            return candidate
+        return "[REDACTED-IP]" if is_public_ip(candidate) else candidate
+
+    def _sub_v4(match: re.Match[str]) -> str:
+        candidate = match.group(1)
+        try:
+            addr = ipaddress.IPv4Address(candidate)
+        except ValueError:
+            return candidate
+        if any(addr in net for net in _LOCAL_NETS[:5]):
+            return candidate
+        return "[REDACTED-IP]"
+
+    out = _IPV6_RE.sub(_sub_v6, text)
+    return _IPV4_RE.sub(_sub_v4, out)
+
+
+def _sanitize_url_match(match: re.Match[str]) -> str:
+    raw_url = match.group(1)
+    try:
+        parts = urlsplit(raw_url)
+    except ValueError:
+        return _URL_USERINFO_RE.sub(r"\1[REDACTED-SECRET]@", raw_url)
+
+    scheme = parts.scheme
+    host = parts.hostname or ""
+    safe_host = redact_target_ip(host) if host else ""
+    if safe_host and ":" in safe_host and safe_host != "[REDACTED-IP]":
+        safe_host = f"[{safe_host}]"
+
+    netloc = ""
+    if safe_host:
+        prefix = "[REDACTED-SECRET]@" if (parts.username or parts.password) else ""
+        port_str = f":{parts.port}" if parts.port is not None else ""
+        netloc = f"{prefix}{safe_host}{port_str}"
+    elif parts.netloc:
+        netloc = _URL_USERINFO_RE.sub("[REDACTED-SECRET]@", parts.netloc)
+
+    out = f"{scheme}://{netloc}{parts.path}"
+    if parts.query:
+        out += f"?{parts.query}"
+    if parts.fragment:
+        out += f"#{parts.fragment}"
+    return out
+
+
+def sanitize_url_and_ips(text: str) -> str:
+    """Idempotently mask URL userinfo, Bearer/API tokens, Windows user paths, and public IPs."""
+    if not text:
+        return text
+    cleaned = _URL_RE.sub(_sanitize_url_match, text)
+    cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED-SECRET]@", cleaned)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
+    cleaned = SECRET_VALUE_RE.sub("[REDACTED-SECRET]", cleaned)
+    cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    return redact_public_ips(cleaned)

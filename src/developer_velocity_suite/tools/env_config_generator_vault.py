@@ -1,5 +1,7 @@
 """Environment configuration vault generator, secret leak auditor, and crypto token synthesizer."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -7,6 +9,11 @@ import re
 import secrets
 import sys
 from typing import Any, Dict, List, Optional, Tuple
+
+from developer_velocity_suite.tools._privacy import (
+    SECRET_VALUE_RE,
+    sanitize_url_and_ips,
+)
 
 SENSITIVE_KEY_PATTERNS = [
     r"secret",
@@ -21,7 +28,7 @@ SENSITIVE_KEY_PATTERNS = [
 
 def _parse_env_file(path: str) -> List[Tuple[str, str, Optional[str]]]:
     """Parse .env file returning list of (key, value, comment)."""
-    items = []
+    items: List[Tuple[str, str, Optional[str]]] = []
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             stripped = line.strip()
@@ -42,30 +49,30 @@ def execute_env_config_generator_vault(
     token_bytes: int = 32,
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Audit environment file for hardcoded secrets and generate sanitized templates.
+    """Audit environment file for hardcoded secrets and generate sanitized templates."""
+    if generate_crypto_token and token_bytes < 16:
+        raise ValueError("token_bytes must be at least 16 bytes for cryptographic security.")
 
-    Args:
-        env_path: Path to source .env file.
-        generate_example_path: Destination path for generated .env.example.
-        generate_crypto_token: Generate secure random secret keys.
-        token_bytes: Number of bytes for generated crypto key.
-        output_path: Optional destination to write JSON audit report.
-
-    Returns:
-        Structured dictionary reporting secret findings and generated templates.
-    """
-    entries = []
+    entries: List[Tuple[str, str, bool]] = []
     suspicious_secrets: List[Dict[str, str]] = []
 
     if env_path and os.path.isfile(env_path):
         parsed = _parse_env_file(env_path)
         for k, v, _ in parsed:
-            is_sensitive = any(re.search(pat, k, re.IGNORECASE) for pat in SENSITIVE_KEY_PATTERNS)
-            if is_sensitive and v and not v.startswith(("your_", "change_", "<", "insert_")):
-                suspicious_secrets.append({"key": k, "sample_length": str(len(v))})
-            entries.append((k, v, is_sensitive))
+            is_sensitive_key = any(re.search(pat, k, re.IGNORECASE) for pat in SENSITIVE_KEY_PATTERNS)
+            has_secret_val = bool(v and SECRET_VALUE_RE.search(v))
+            is_placeholder = v.startswith(("your_", "change_", "<", "insert_"))
+            is_sensitive = (is_sensitive_key and not is_placeholder and bool(v)) or has_secret_val
 
-    generated_example_content = ""
+            if is_sensitive:
+                reason = "value_signature" if has_secret_val else "sensitive_key_name"
+                suspicious_secrets.append({
+                    "key": k,
+                    "sample_length": str(len(v)),
+                    "reason": reason,
+                })
+            entries.append((k, v, is_sensitive_key or has_secret_val))
+
     if generate_example_path and entries:
         example_lines = [
             "# Auto-generated sanitized environment configuration template",
@@ -76,7 +83,7 @@ def execute_env_config_generator_vault(
             if is_sens:
                 example_lines.append(f"{k}=your_{k.lower()}_here")
             else:
-                example_lines.append(f"{k}={v}")
+                example_lines.append(f"{k}={sanitize_url_and_ips(v)}")
         generated_example_content = "\n".join(example_lines) + "\n"
 
         os.makedirs(os.path.dirname(os.path.abspath(generate_example_path)) or ".", exist_ok=True)
@@ -87,18 +94,18 @@ def execute_env_config_generator_vault(
 
     result = {
         "status": "success",
-        "env_path": env_path,
+        "env_path": sanitize_url_and_ips(env_path) if env_path else None,
         "variables_scanned": len(entries),
         "suspicious_hardcoded_secrets": suspicious_secrets,
         "is_production_safe": len(suspicious_secrets) == 0,
-        "example_template_path": generate_example_path,
+        "example_template_path": sanitize_url_and_ips(generate_example_path) if generate_example_path else None,
         "generated_crypto_token": crypto_key_hex,
     }
 
     if output_path:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+            json.dump(result, out_f, indent=2, ensure_ascii=False)
 
     return result
 

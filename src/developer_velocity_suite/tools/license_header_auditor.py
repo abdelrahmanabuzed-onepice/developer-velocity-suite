@@ -1,10 +1,16 @@
 """License header auditor and copyright notice compliance enforcement tool."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import sys
 from typing import Any, Dict, List, Optional
+
+from developer_velocity_suite.tools._privacy import sanitize_url_and_ips
+
+_SKIP_DIRS = {"__pycache__", ".git", "venv", ".venv", ".pytest_cache", "build", "dist", "node_modules"}
 
 SUPPORTED_EXTENSIONS = {
     ".py": "#",
@@ -53,9 +59,8 @@ def execute_license_header_auditor(
     if os.path.isfile(target_path):
         files_to_check.append(target_path)
     elif os.path.isdir(target_path):
-        for root, _, filenames in os.walk(target_path):
-            if any(p in root for p in ("__pycache__", ".git", "venv", ".pytest_cache", "build", "dist")):
-                continue
+        for root, dirs, filenames in os.walk(target_path):
+            dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
             for f in filenames:
                 ext = os.path.splitext(f)[1].lower()
                 if ext in SUPPORTED_EXTENSIONS:
@@ -83,27 +88,35 @@ def execute_license_header_auditor(
                     f"{comment_prefix} SPDX-License-Identifier: MIT\n\n"
                 )
                 header_to_inject = license_text or default_notice
-                new_content = header_to_inject + content
+                lines = content.splitlines(keepends=True)
+                insert_idx = 0
+                if lines and lines[0].startswith("#!"):
+                    insert_idx = 1
+                if insert_idx < len(lines) and "coding" in lines[insert_idx] and lines[insert_idx].lstrip().startswith("#"):
+                    insert_idx += 1
+                prefix = "".join(lines[:insert_idx])
+                suffix = "".join(lines[insert_idx:])
+                new_content = prefix + header_to_inject + suffix
                 with open(f_path, "w", encoding="utf-8") as out_f:
                     out_f.write(new_content)
-                fixed_files.append(f_path)
+                fixed_files.append(sanitize_url_and_ips(f_path))
 
     result = {
         "status": "success",
-        "target_path": target_path,
+        "target_path": sanitize_url_and_ips(target_path),
         "total_files_audited": len(files_to_check),
         "compliant_count": len(compliant_files),
         "missing_header_count": len(missing_files),
         "fixed_count": len(fixed_files),
         "applied_fixes": apply_fix,
-        "missing_files": missing_files,
+        "missing_files": [sanitize_url_and_ips(p) for p in missing_files],
         "fixed_files": fixed_files,
     }
 
     if output_path:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+            json.dump(result, out_f, indent=2, ensure_ascii=False)
 
     return result
 

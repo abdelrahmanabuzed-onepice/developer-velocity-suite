@@ -1,5 +1,7 @@
 """Git repository commit activity, author velocity, and file churn hotspot analyzer."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -7,6 +9,8 @@ import subprocess
 import sys
 from collections import Counter
 from typing import Any, Dict, List, Optional
+
+from developer_velocity_suite.tools._privacy import sanitize_url_and_ips
 
 
 def execute_git_repo_activity_analyzer(
@@ -26,10 +30,11 @@ def execute_git_repo_activity_analyzer(
     """
     repo_path = os.path.abspath(repo_path)
     git_dir = os.path.join(repo_path, ".git")
+    safe_repo = sanitize_url_and_ips(repo_path)
     if not os.path.isdir(git_dir):
         return {
             "status": "not_a_git_repo",
-            "repo_path": repo_path,
+            "repo_path": safe_repo,
             "commits_analyzed": 0,
             "unique_authors_count": 0,
             "top_authors": [],
@@ -40,13 +45,21 @@ def execute_git_repo_activity_analyzer(
     # Query commit log: author, timestamp, hash
     log_cmd = ["git", "log", f"-n{max_commits}", "--pretty=format:%an||%ad||%h", "--date=short"]
     try:
-        proc = subprocess.run(log_cmd, cwd=repo_path, capture_output=True, text=True, check=True)
+        proc = subprocess.run(
+            log_cmd,
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
         lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     except Exception as ex:
         return {
             "status": "failed",
-            "repo_path": repo_path,
-            "error": f"Failed to execute git log: {ex}",
+            "repo_path": safe_repo,
+            "error": sanitize_url_and_ips(f"Failed to execute git log: {ex}"),
             "commits_analyzed": 0,
         }
 
@@ -63,7 +76,15 @@ def execute_git_repo_activity_analyzer(
     churn_cmd = ["git", "log", f"-n{max_commits}", "--name-only", "--pretty=format:"]
     file_churn_counter: Counter = Counter()
     try:
-        proc_churn = subprocess.run(churn_cmd, cwd=repo_path, capture_output=True, text=True, check=True)
+        proc_churn = subprocess.run(
+            churn_cmd,
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
         for f in proc_churn.stdout.splitlines():
             f_clean = f.strip()
             if f_clean:
@@ -71,13 +92,13 @@ def execute_git_repo_activity_analyzer(
     except Exception:
         pass
 
-    top_authors = [{"author": a, "commits": c} for a, c in authors_counter.most_common(10)]
-    top_churn = [{"file": f, "modifications": m} for f, m in file_churn_counter.most_common(10)]
+    top_authors = [{"author": sanitize_url_and_ips(a), "commits": c} for a, c in authors_counter.most_common(10)]
+    top_churn = [{"file": sanitize_url_and_ips(f), "modifications": m} for f, m in file_churn_counter.most_common(10)]
     commit_activity_curve = [{"date": d, "commits": c} for d, c in sorted(dates_counter.items())]
 
     result = {
         "status": "success",
-        "repo_path": repo_path,
+        "repo_path": safe_repo,
         "commits_analyzed": len(lines),
         "unique_authors_count": len(authors_counter),
         "top_authors": top_authors,
@@ -88,7 +109,7 @@ def execute_git_repo_activity_analyzer(
     if output_path:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
         with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+            json.dump(result, out_f, indent=2, ensure_ascii=False)
 
     return result
 

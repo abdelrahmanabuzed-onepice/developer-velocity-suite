@@ -1,52 +1,84 @@
 """Multi-repository workspace auditor assessing uncommitted changes, branch tracking, and sync health."""
 
+from __future__ import annotations
+
 import argparse
 import json
+import logging
 import os
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional
 
+from developer_velocity_suite.tools._privacy import sanitize_url_and_ips
+
+logger = logging.getLogger(__name__)
+
 
 def _inspect_git_repo(repo_dir: str) -> Dict[str, Any]:
-    """Inspect local git status, active branch, dirty worktree, and untracked files."""
+    """Inspect local git status, active branch, dirty worktree, and sanitized remote URL."""
     try:
-        # Branch
-        b_res = subprocess.run(["git", "branch", "--show-current"], cwd=repo_dir, capture_output=True, text=True, check=True)
+        b_res = subprocess.run(
+            ["git", "branch", "--show-current"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
         branch = b_res.stdout.strip() or "HEAD (detached)"
 
-        # Status porcelain
-        s_res = subprocess.run(["git", "status", "--porcelain"], cwd=repo_dir, capture_output=True, text=True, check=True)
+        s_res = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
         status_lines = [l.strip() for l in s_res.stdout.splitlines() if l.strip()]
 
         staged = sum(1 for l in status_lines if l and l[0] in "MADRC")
         unstaged = sum(1 for l in status_lines if len(l) > 1 and l[1] in "MD")
         untracked = sum(1 for l in status_lines if l.startswith("??"))
-
         is_clean = len(status_lines) == 0
 
-        # Remote URL
-        r_res = subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=repo_dir, capture_output=True, text=True)
-        remote_url = r_res.stdout.strip() if r_res.returncode == 0 else "None"
+        r_res = subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        raw_remote = r_res.stdout.strip() if r_res.returncode == 0 else "None"
+        remote_url = sanitize_url_and_ips(raw_remote)
 
-        # Ahead / Behind
         ahead = 0
         behind = 0
         try:
             rev_res = subprocess.run(
                 ["git", "rev-list", "--left-right", "--count", f"{branch}...@{{upstream}}"],
-                cwd=repo_dir, capture_output=True, text=True, check=True
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
             )
             parts = rev_res.stdout.strip().split()
             if len(parts) >= 2:
                 ahead = int(parts[0])
                 behind = int(parts[1])
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            logger.debug("No upstream tracking count for %s: %s", repo_dir, exc)
 
         return {
             "name": os.path.basename(repo_dir),
             "path": repo_dir,
+            "sanitized_path": sanitize_url_and_ips(repo_dir),
             "branch": branch,
             "remote": remote_url,
             "is_clean": is_clean,
@@ -62,7 +94,7 @@ def _inspect_git_repo(repo_dir: str) -> Dict[str, Any]:
             "name": os.path.basename(repo_dir),
             "path": repo_dir,
             "status": "error",
-            "error": str(ex),
+            "error": sanitize_url_and_ips(str(ex)),
         }
 
 
@@ -86,13 +118,15 @@ def execute_repo_health_dashboard(
     if os.path.isdir(os.path.join(workspace_dir, ".git")):
         discovered_repos.append(workspace_dir)
     else:
-        # Check subdirectories
+        # Check subdirectories using closed scandir context manager
         try:
-            for entry in os.scandir(workspace_dir):
-                if entry.is_dir() and os.path.isdir(os.path.join(entry.path, ".git")):
-                    discovered_repos.append(entry.path)
+            with os.scandir(workspace_dir) as entries:
+                for entry in entries:
+                    if entry.is_dir() and os.path.isdir(os.path.join(entry.path, ".git")):
+                        discovered_repos.append(entry.path)
+            discovered_repos.sort()
         except Exception as ex:
-            raise RuntimeError(f"Failed to scan workspace directory {workspace_dir}: {ex}")
+            raise RuntimeError(f"Failed to scan workspace directory {sanitize_url_and_ips(workspace_dir)}: {ex}")
 
     repo_audits = [_inspect_git_repo(r) for r in discovered_repos]
 
@@ -101,7 +135,7 @@ def execute_repo_health_dashboard(
 
     result = {
         "status": "success",
-        "workspace_dir": workspace_dir,
+        "workspace_dir": sanitize_url_and_ips(workspace_dir),
         "total_repositories": len(repo_audits),
         "clean_repositories": clean_count,
         "dirty_repositories": dirty_count,

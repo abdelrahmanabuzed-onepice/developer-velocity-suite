@@ -1,5 +1,9 @@
 # Developer Velocity Suite
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Portfolio Hub](https://img.shields.io/badge/Portfolio-developer--velocity--suite-0ea5e9)](https://abdelrahmanabuzed-onepice.github.io/#developer-velocity-suite)
+
 A suite of productivity, repository telemetry, release automation, and systems governance tools engineered for senior developer workflows.
 
 ## Architecture
@@ -86,7 +90,8 @@ Execute the unit test suite:
 pytest tests/
 ```
 
-## Author
+## Author & Bilingual Summary (نبذة عربية)
 
-Abdelrahman Abouzed  
-GitHub: [abdelrahmanabuzed-onepice](https://github.com/abdelrahmanabuzed-onepice)
+Abdelrahman Abouzed — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [Portfolio Hub (`#developer-velocity-suite`)](https://abdelrahmanabuzed-onepice.github.io/#developer-velocity-suite) • [everyday-dev-tools](https://github.com/abdelrahmanabuzed-onepice/everyday-dev-tools) • [daily-automations](https://github.com/abdelrahmanabuzed-onepice/daily-automations).
+
+**بالعربية:** حزمة أدوات إنتاجية المطورين لإدارة ملفات البيئة السرية، تدقيق ملفات Docker، فحص صحة مستودعات Git، وأتمتة مهام التطوير اليومية بأمان.
