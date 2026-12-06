@@ -61,7 +61,7 @@ def execute_env_config_generator_vault(
         for k, v, _ in parsed:
             is_sensitive_key = any(re.search(pat, k, re.IGNORECASE) for pat in SENSITIVE_KEY_PATTERNS)
             has_secret_val = bool(v and SECRET_VALUE_RE.search(v))
-            is_placeholder = v.startswith(("your_", "change_", "<", "insert_"))
+            is_placeholder = v.lower().startswith(("your_", "change_", "<", "insert_", "replace_", "example_", "[redacted"))
             is_sensitive = (is_sensitive_key and not is_placeholder and bool(v)) or has_secret_val
 
             if is_sensitive:

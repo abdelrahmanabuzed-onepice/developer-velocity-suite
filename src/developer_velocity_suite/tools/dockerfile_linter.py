@@ -23,7 +23,7 @@ _TLS_BYPASS_RE = re.compile(
 )
 _CHMOD_WORLD_RE = re.compile(r"(?i)\bchmod\b[^\n]*(?:\b0?777\b|a\+rwx)")
 _SENSITIVE_COPY_RE = re.compile(
-    r"(?i)(?:^|\s)(?:\.env(?:\.\w+)?|id_(?:rsa|dsa|ecdsa|ed25519)|[^/\s]+\.(?:pem|pfx|p12|key)|\.npmrc|\.pypirc|credentials\.json)(?:\s|$)"
+    r"(?i)(?:^|\s)(?:\.env(?:\.\w+)?|id_(?:rsa|dsa|ecdsa|ed25519)|\.aws[\\/]credentials|\.docker[\\/]config\.json|\.ssh[\\/]|kubeconfig|[^/\s]+\.(?:pem|pfx|p12|key)|\.npmrc|\.pypirc|credentials\.json)(?:\s|$)"
 )
 _RISKY_EXPOSE_PORTS = {"22": "SSH", "23": "Telnet", "2375": "Unencrypted Docker Daemon"}
 
@@ -107,6 +107,13 @@ def _lint_dockerfile_lines(lines: List[str]) -> List[Dict[str, Any]]:
                 })
 
         if instruction == "RUN":
+            if SECRET_VALUE_RE.search(clean) or _IMAGE_SECRET_KEY_RE.search(clean):
+                issues.append({
+                    "line": idx,
+                    "rule": "SEC001",
+                    "severity": "ERROR",
+                    "message": "Potential hardcoded secret or API token in container RUN layer; mount via BuildKit --mount=type=secret instead.",
+                })
             if "apt-get update" in clean and "rm -rf /var/lib/apt/lists" not in clean:
                 issues.append({
                     "line": idx,

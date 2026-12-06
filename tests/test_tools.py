@@ -374,4 +374,50 @@ def test_git_activity_arabic_utf8_and_forward_slash_proxy_auth_privacy(tmp_path)
     assert once == "C:/Users/[REDACTED-USER]/src C:/Users/Public/ok Proxy-Authorization: Basic [REDACTED-SECRET] Basic docs"
 
 
+def test_privacy_kv_prose_vault_placeholders_and_dockerfile_run_secrets(tmp_path):
+    from developer_velocity_suite.tools._privacy import sanitize_url_and_ips
+
+    sample = (
+        'Authorization: rawtok444 X-Goog-Api-Key: goog_9988 '
+        'password="qSec!" "client_secret": "sec_12345" ghs_serviceToken1234 '
+        'Basic docs explain Token bucket and Password failed prose'
+    )
+    once = sanitize_url_and_ips(sample)
+    assert once == sanitize_url_and_ips(once)
+    assert "Authorization: [REDACTED-SECRET]" in once
+    assert "rawtok444" not in once
+    assert "goog_9988" not in once
+    assert 'password="[REDACTED-SECRET]"' in once
+    assert "qSec!" not in once
+    assert '"client_secret": "[REDACTED-SECRET]"' in once
+    assert "sec_12345" not in once
+    assert "ghs_serviceToken1234" not in once
+    assert "Basic docs explain Token bucket and Password failed prose" in once
+
+    # Uppercase placeholder should not flag as real secret in env_vault
+    env_file = tmp_path / ".env"
+    env_file.write_text("API_KEY=YOUR_API_KEY_HERE\nGH_TOKEN=ghs_serviceToken1234\n", encoding="utf-8")
+    vault_res = execute_env_config_generator_vault(env_path=str(env_file))
+    flagged_keys = [item["key"] for item in vault_res["suspicious_hardcoded_secrets"]]
+    assert "API_KEY" not in flagged_keys
+    assert "GH_TOKEN" in flagged_keys
+
+    # Dockerfile RUN layer embedded token + .aws/credentials COPY detection
+    df = tmp_path / "Dockerfile.runsec"
+    df.write_text(
+        "FROM python:3.11.9-slim\n"
+        "RUN curl -H 'Authorization: Bearer sk-proj-abcdef1234567890' https://example.com\n"
+        "COPY .aws/credentials /root/.aws/credentials\n"
+        "USER appuser\n"
+        "HEALTHCHECK CMD python -c \"print(1)\"\n"
+        'CMD ["python", "app.py"]\n',
+        encoding="utf-8",
+    )
+    lint_res = execute_dockerfile_linter(dockerfile_path=str(df))
+    rules = [iss["rule"] for iss in lint_res["issues"]]
+    assert "SEC001" in rules
+    assert "SEC005" in rules
+
+
+
 

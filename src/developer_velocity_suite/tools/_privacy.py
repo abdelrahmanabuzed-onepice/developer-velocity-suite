@@ -29,7 +29,22 @@ _URL_RE = re.compile(
 )
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,18}://)([^/\s@?#]+@)")
 _AUTH_HEADER_RE = re.compile(
-    r"(\b(?:Authorization|Proxy-Authorization|X-Api-Key|Api-Key)\s*:\s*(?:Bearer|Basic|Token)?\s*|(?:\b(?:Bearer|Token)\s+))(?!\[REDACTED\b)([A-Za-z0-9._~+/=-]{8,})",
+    r"("
+    r"\b(?:Proxy-)?Authorization[\"']?\s*:\s*[\"']?(?:(?:Bearer|Basic|Token|ApiKey|Api-Key)\s+)?"
+    r"|\b(?:X-Goog-Api-Key|X-Api-Key|Api-Key)[\"']?\s*:\s*[\"']?"
+    r"|\bBearer\s+"
+    r"|\b(?:Basic|Token)\s+(?=(?-i:[A-Za-z0-9._~+/=-]*(?:[\d_~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z0-9])|[A-Za-z0-9]{12,}))"
+    r")"
+    r"(?!(?:Bearer|Basic|Token|ApiKey|Api-Key)\s+\[REDACTED\b|\[REDACTED\b)"
+    r"([A-Za-z0-9._~+/=-]{4,})",
+    re.IGNORECASE,
+)
+_KV_SECRET_RE = re.compile(
+    r"("
+    r"--?(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|password|passwd|pwd|pass|secret|token|auth)\s*(?:=|\s+)\s*[\"']?"
+    r"|\b(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|password|passwd|pwd|pass|secret|token|auth)[\"']?\s*[:=]\s*[\"']?"
+    r")"
+    r"(?!\[REDACTED\b)([^\s'\",;&]+)",
     re.IGNORECASE,
 )
 _WIN_USER_PATH_RE = re.compile(
@@ -42,13 +57,13 @@ SECRET_VALUE_RE = re.compile(
     r"AQ\.[A-Za-z0-9_-]{16,}"
     r"|AIza[0-9A-Za-z_-]{20,}"
     r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
-    r"|gsk_[A-Za-z0-9]{16,}"
-    r"|pplx-[A-Za-z0-9]{16,}"
-    r"|nvapi-[A-Za-z0-9_-]{16,}"
-    r"|hf_[A-Za-z0-9]{16,}"
-    r"|csk-[A-Za-z0-9_-]{16,}"
+    r"|gsk_[A-Za-z0-9_-]{12,}"
+    r"|pplx-[A-Za-z0-9_-]{12,}"
+    r"|nvapi-[A-Za-z0-9_-]{12,}"
+    r"|hf_[A-Za-z0-9]{12,}"
+    r"|csk-[A-Za-z0-9_-]{12,}"
     r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
-    r"|gh[pousr]_[A-Za-z0-9]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9_]{12,}"
     r"|github_pat_[A-Za-z0-9_]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
     r"|AKIA[0-9A-Z]{16}"
@@ -161,6 +176,7 @@ def sanitize_url_and_ips(text: str) -> str:
     cleaned = _URL_RE.sub(_sanitize_url_match, text)
     cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED-SECRET]@", cleaned)
     cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = SECRET_VALUE_RE.sub("[REDACTED-SECRET]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
     return redact_public_ips(cleaned)
