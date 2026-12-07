@@ -41,11 +41,14 @@ _AUTH_HEADER_RE = re.compile(
 )
 _KV_SECRET_RE = re.compile(
     r"("
-    r"--?(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|password|passwd|pwd|pass|secret|token|auth)\s*(?:=|\s+)\s*[\"']?"
-    r"|\b(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|password|passwd|pwd|pass|secret|token|auth)[\"']?\s*[:=]\s*[\"']?"
+    r"--?(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|password|passwd|pwd|pass|secret|token|auth)\s*(?:=|\s+)\s*[\"']?"
+    r"|\b(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|password|passwd|pwd|pass|secret|token|auth)[\"']?\s*[:=]\s*[\"']?"
     r")"
     r"(?!\[REDACTED\b)([^\s'\",;&]+)",
     re.IGNORECASE,
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|$))([^/\r\n\s\"']+)"
 )
 _WIN_USER_PATH_RE = re.compile(
     r"([A-Za-z]:[\\/]+Users[\\/]+)(?!Public(?:[\\/]|$)|Default(?:[\\/]|$)|All Users(?:[\\/]|$)|\[REDACTED-USER\])([^\\/:*?\"<>|\r\n]+)",
@@ -55,12 +58,12 @@ _WIN_USER_PATH_RE = re.compile(
 SECRET_VALUE_RE = re.compile(
     r"(?:"
     r"AQ\.[A-Za-z0-9_-]{16,}"
-    r"|AIza[0-9A-Za-z_-]{20,}"
-    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|AIza[0-9A-Za-z_-]{16,}"
+    r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}"
     r"|gsk_[A-Za-z0-9_-]{12,}"
     r"|pplx-[A-Za-z0-9_-]{12,}"
     r"|nvapi-[A-Za-z0-9_-]{12,}"
-    r"|hf_[A-Za-z0-9]{12,}"
+    r"|hf_[A-Za-z0-9_-]{12,}"
     r"|csk-[A-Za-z0-9_-]{12,}"
     r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
     r"|gh[pousr]_[A-Za-z0-9_]{12,}"
@@ -74,7 +77,7 @@ SECRET_VALUE_RE = re.compile(
 
 
 def is_local_ip(candidate: str) -> bool:
-    """Return True if candidate parses as an explicitly allowed local/loopback IP."""
+    """Return True if candidate parses as an explicitly allowed local/loopback/unspecified IP."""
     clean = candidate.strip()
     if "%" in clean:
         clean = clean.split("%", 1)[0]
@@ -85,6 +88,8 @@ def is_local_ip(candidate: str) -> bool:
     mapped = getattr(addr, "ipv4_mapped", None)
     if mapped is not None:
         addr = mapped
+    if addr.is_unspecified:
+        return True
     return any(addr in net for net in _LOCAL_NETS)
 
 
@@ -112,11 +117,13 @@ def is_public_ip(candidate: str) -> bool:
     mapped = getattr(addr, "ipv4_mapped", None)
     if mapped is not None:
         addr = mapped
+    if addr.is_unspecified:
+        return False
     return not any(addr in net for net in _LOCAL_NETS)
 
 
 def redact_public_ips(text: str) -> str:
-    """Replace public IPv4 and IPv6 literals with [REDACTED-IP], keeping local CIDRs intact."""
+    """Replace public IPv4 and IPv6 literals with [REDACTED-IP], keeping local CIDRs and 0.0.0.0/:: intact."""
     if not text:
         return text
 
@@ -132,7 +139,7 @@ def redact_public_ips(text: str) -> str:
             addr = ipaddress.IPv4Address(candidate)
         except ValueError:
             return candidate
-        if any(addr in net for net in _LOCAL_NETS[:5]):
+        if addr.is_unspecified or any(addr in net for net in _LOCAL_NETS[:5]):
             return candidate
         return "[REDACTED-IP]"
 
@@ -179,4 +186,5 @@ def sanitize_url_and_ips(text: str) -> str:
     cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED-SECRET]", cleaned)
     cleaned = SECRET_VALUE_RE.sub("[REDACTED-SECRET]", cleaned)
     cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
+    cleaned = _LINUX_HOME_PATH_RE.sub(r"\1[REDACTED-USER]", cleaned)
     return redact_public_ips(cleaned)

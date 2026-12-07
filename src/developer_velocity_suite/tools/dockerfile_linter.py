@@ -21,6 +21,9 @@ _PIPE_SHELL_RE = re.compile(r"(?i)(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh|ash|
 _TLS_BYPASS_RE = re.compile(
     r"(?i)(?:pip\d?\b[^\n]*--trusted-host|\bcurl\b[^\n]*(?:\s-k\b|--insecure\b)|\bwget\b[^\n]*--no-check-certificate\b)"
 )
+_ENV_TLS_DISABLE_RE = re.compile(
+    r"(?i)\b(?:NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*0|PYTHONHTTPSVERIFY\s*=\s*0|GIT_SSL_NO_VERIFY\s*=\s*(?:1|true|yes))\b"
+)
 _CHMOD_WORLD_RE = re.compile(r"(?i)\bchmod\b[^\n]*(?:\b0?777\b|a\+rwx)")
 _SENSITIVE_COPY_RE = re.compile(
     r"(?i)(?:^|\s)(?:\.env(?:\.\w+)?|id_(?:rsa|dsa|ecdsa|ed25519)|\.aws[\\/]credentials|\.docker[\\/]config\.json|\.ssh[\\/]|kubeconfig|[^/\s]+\.(?:pem|pfx|p12|key)|\.npmrc|\.pypirc|credentials\.json)(?:\s|$)"
@@ -105,6 +108,13 @@ def _lint_dockerfile_lines(lines: List[str]) -> List[Dict[str, Any]]:
                     "severity": "ERROR",
                     "message": f"Potential hardcoded secret in container {instruction} layer; inject at runtime instead.",
                 })
+            if _ENV_TLS_DISABLE_RE.search(clean):
+                issues.append({
+                    "line": idx,
+                    "rule": "SEC002",
+                    "severity": "ERROR",
+                    "message": f"TLS verification globally disabled via {instruction}; keep certificate checks enabled.",
+                })
 
         if instruction == "RUN":
             if SECRET_VALUE_RE.search(clean) or _IMAGE_SECRET_KEY_RE.search(clean):
@@ -120,6 +130,13 @@ def _lint_dockerfile_lines(lines: List[str]) -> List[Dict[str, Any]]:
                     "rule": "DL3009",
                     "severity": "INFO",
                     "message": "apt-get update executed without subsequent cache removal (rm -rf /var/lib/apt/lists/*).",
+                })
+            if re.search(r"(?i)\bapk\s+add\b", clean) and "--no-cache" not in clean:
+                issues.append({
+                    "line": idx,
+                    "rule": "DL3018",
+                    "severity": "INFO",
+                    "message": "Use 'apk add --no-cache' to avoid retaining Alpine package cache inside container layers.",
                 })
             if re.search(r"\bsudo\b", clean):
                 issues.append({

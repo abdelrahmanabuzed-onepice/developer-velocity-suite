@@ -27,13 +27,15 @@ SENSITIVE_KEY_PATTERNS = [
 
 
 def _parse_env_file(path: str) -> List[Tuple[str, str, Optional[str]]]:
-    """Parse .env file returning list of (key, value, comment)."""
+    """Parse .env file returning list of (key, value, comment), stripping optional shell 'export ' prefix."""
     items: List[Tuple[str, str, Optional[str]]] = []
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
+            if stripped.lower().startswith("export "):
+                stripped = stripped[7:].strip()
             if "=" in stripped:
                 k, v = stripped.split("=", 1)
                 k = k.strip()
@@ -50,8 +52,8 @@ def execute_env_config_generator_vault(
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Audit environment file for hardcoded secrets and generate sanitized templates."""
-    if generate_crypto_token and token_bytes < 16:
-        raise ValueError("token_bytes must be at least 16 bytes for cryptographic security.")
+    if generate_crypto_token and (token_bytes < 16 or token_bytes > 256):
+        raise ValueError("token_bytes must be between 16 and 256 bytes for cryptographic security.")
 
     entries: List[Tuple[str, str, bool]] = []
     suspicious_secrets: List[Dict[str, str]] = []
@@ -61,7 +63,7 @@ def execute_env_config_generator_vault(
         for k, v, _ in parsed:
             is_sensitive_key = any(re.search(pat, k, re.IGNORECASE) for pat in SENSITIVE_KEY_PATTERNS)
             has_secret_val = bool(v and SECRET_VALUE_RE.search(v))
-            is_placeholder = v.lower().startswith(("your_", "change_", "<", "insert_", "replace_", "example_", "[redacted"))
+            is_placeholder = v.lower().startswith(("your_", "change_", "changeme", "placeholder", "dummy", "<", "insert_", "replace_", "example_", "[redacted"))
             is_sensitive = (is_sensitive_key and not is_placeholder and bool(v)) or has_secret_val
 
             if is_sensitive:

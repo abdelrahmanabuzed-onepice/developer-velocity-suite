@@ -419,5 +419,61 @@ def test_privacy_kv_prose_vault_placeholders_and_dockerfile_run_secrets(tmp_path
     assert "SEC005" in rules
 
 
+def test_privacy_linux_home_unspecified_ip_mock_server_ephemeral_port_headers_and_env_export(tmp_path):
+    from developer_velocity_suite.tools._privacy import is_local_ip, is_public_ip, sanitize_url_and_ips
 
+    assert is_local_ip("0.0.0.0") is True
+    assert is_local_ip("::") is True
+    assert is_public_ip("0.0.0.0") is False
+    assert is_public_ip("::") is False
+
+    raw = (
+        "bind=http://0.0.0.0:8080/health egress=http://198.51.100.44:9000/hook "
+        "path=/home/abdelrahman/.ssh/id_rsa refresh_token=rt_8899 secret_key=sk_1122 "
+        "t1=sk-proj-short123456 t2=AIza1234567890abcdef"
+    )
+    cleaned = sanitize_url_and_ips(raw)
+    assert cleaned == sanitize_url_and_ips(cleaned)
+    assert "http://0.0.0.0:8080/health" in cleaned
+    assert "198.51.100.44" not in cleaned
+    assert "[REDACTED-IP]:9000/hook" in cleaned
+    assert "/home/[REDACTED-USER]/.ssh/id_rsa" in cleaned
+    assert "abdelrahman" not in cleaned
+    for leaked in ("rt_8899", "sk_1122", "sk-proj-short123456", "AIza1234567890abcdef"):
+        assert leaked not in cleaned
+
+    # Mock server returns real bound ephemeral port for port=0 and rejects invalid ports / malformed JSON
+    ephem = execute_api_mock_server(port=0, run_daemon=False)
+    assert ephem["status"] == "success"
+    assert isinstance(ephem["port"], int) and ephem["port"] > 0
+
+    bad_port = execute_api_mock_server(port=70000, run_daemon=False)
+    assert bad_port["status"] == "error"
+    bad_json = execute_api_mock_server(port=0, routes_json="{bad json", run_daemon=False)
+    assert bad_json["status"] == "error"
+
+    # Dockerfile ENV TLS disable & apk add without --no-cache rules
+    df = tmp_path / "Dockerfile.tlsenv"
+    df.write_text(
+        "FROM node:20-alpine\n"
+        "ENV NODE_TLS_REJECT_UNAUTHORIZED=0\n"
+        "RUN apk add curl\n"
+        "USER node\n"
+        "HEALTHCHECK CMD node -v\n",
+        encoding="utf-8",
+    )
+    lint_res = execute_dockerfile_linter(dockerfile_path=str(df))
+    rules = {iss["rule"] for iss in lint_res["issues"]}
+    assert {"SEC002", "DL3018"} <= rules
+
+    # env_vault strips shell 'export ' prefix and supports placeholder detection
+    env_file = tmp_path / ".env.export"
+    env_file.write_text(
+        "export SECRET_KEY=prodRealKey9988\nexport PLACEHOLDER_TOKEN=changeme\n",
+        encoding="utf-8",
+    )
+    v_res = execute_env_config_generator_vault(env_path=str(env_file))
+    flagged = [item["key"] for item in v_res["suspicious_hardcoded_secrets"]]
+    assert "SECRET_KEY" in flagged
+    assert "PLACEHOLDER_TOKEN" not in flagged
 
