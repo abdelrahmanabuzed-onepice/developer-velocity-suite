@@ -345,8 +345,11 @@ def test_license_auditor_preserves_shebang_coding_and_build_subdir(tmp_path):
     assert lines[1] == "# -*- coding: utf-8 -*-"
     assert "Copyright" in lines[2]
     loaded_report = json.loads(report.read_text(encoding="utf-8"))
-    assert "[REDACTED-USER]" in loaded_report["target_path"]
+    raw_target = str(tmp_path.resolve())
+    if f"Users\\{Path.home().name}" in raw_target or f"/home/{Path.home().name}" in raw_target:
+        assert "[REDACTED-USER]" in loaded_report["target_path"]
     assert f"Users\\{Path.home().name}" not in loaded_report["target_path"]
+    assert f"/home/{Path.home().name}" not in loaded_report["target_path"]
 
 
 def test_git_activity_arabic_utf8_and_forward_slash_proxy_auth_privacy(tmp_path):
