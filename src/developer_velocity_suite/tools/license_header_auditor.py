@@ -5,10 +5,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from typing import Any, Dict, List, Optional
 
-from developer_velocity_suite.tools._privacy import sanitize_url_and_ips
+from developer_velocity_suite.tools._privacy import (
+    _MAX_DEV_FILE_BYTES,
+    atomic_write_text,
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    read_safe_input_bytes,
+    sanitize_url_and_ips,
+    validate_safe_output_path,
+)
 
 _SKIP_DIRS = {"__pycache__", ".git", "venv", ".venv", ".pytest_cache", "build", "dist", "node_modules"}
 
@@ -23,6 +32,9 @@ SUPPORTED_EXTENSIONS = {
     ".cpp": "//",
     ".java": "//",
 }
+
+
+_is_reparse_or_symlink = has_symlink_or_reparse_ancestor
 
 
 def _has_license_header(content: str) -> bool:
@@ -53,28 +65,54 @@ def execute_license_header_auditor(
     Returns:
         Structured dictionary listing compliant and non-compliant files.
     """
+    if not isinstance(target_path, str) or not target_path.strip() or has_control_chars(target_path):
+        raise ValueError("Invalid empty or control-character target_path.")
+    if not isinstance(author, str) or has_control_chars(author):
+        raise ValueError("Invalid author string.")
+    if isinstance(year, bool) or not isinstance(year, int):
+        raise ValueError("year must be an integer.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
     target_path = os.path.abspath(target_path)
+    if _is_reparse_or_symlink(target_path):
+        raise ValueError(sanitize_url_and_ips(f"Refusing symlink/reparse target_path: {target_path}"))
     files_to_check: List[str] = []
 
     if os.path.isfile(target_path):
+        st = os.lstat(target_path)
+        st_mode = getattr(st, "st_mode", 0)
+        if st_mode and not stat.S_ISREG(st_mode):
+            raise ValueError(sanitize_url_and_ips(f"Refusing non-regular target_path: {target_path}"))
+        if getattr(st, "st_size", 0) > _MAX_DEV_FILE_BYTES:
+            raise ValueError(sanitize_url_and_ips(f"Target file exceeds maximum allowed size: {target_path}"))
         files_to_check.append(target_path)
     elif os.path.isdir(target_path):
-        for root, dirs, filenames in os.walk(target_path):
-            dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
-            for f in filenames:
+        for root, dirs, filenames in os.walk(target_path, followlinks=False):
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if d not in _SKIP_DIRS and not _is_reparse_or_symlink(os.path.join(root, d))
+            ]
+            for f in sorted(filenames):
+                fpath = os.path.join(root, f)
                 ext = os.path.splitext(f)[1].lower()
-                if ext in SUPPORTED_EXTENSIONS:
-                    files_to_check.append(os.path.join(root, f))
+                if ext not in SUPPORTED_EXTENSIONS or _is_reparse_or_symlink(fpath):
+                    continue
+                try:
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                st_mode = getattr(st, "st_mode", 0)
+                if (not st_mode or stat.S_ISREG(st_mode)) and getattr(st, "st_size", 0) <= _MAX_DEV_FILE_BYTES:
+                    files_to_check.append(fpath)
     else:
-        raise FileNotFoundError(f"Target not found: {target_path}")
+        raise FileNotFoundError(sanitize_url_and_ips(f"Target not found: {target_path}"))
 
     compliant_files: List[str] = []
     missing_files: List[str] = []
     fixed_files: List[str] = []
 
     for f_path in files_to_check:
-        with open(f_path, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
+        content = read_safe_input_bytes(f_path, field_name="target_path").decode("utf-8-sig", errors="replace")
 
         if _has_license_header(content):
             compliant_files.append(f_path)
@@ -97,8 +135,7 @@ def execute_license_header_auditor(
                 prefix = "".join(lines[:insert_idx])
                 suffix = "".join(lines[insert_idx:])
                 new_content = prefix + header_to_inject + suffix
-                with open(f_path, "w", encoding="utf-8") as out_f:
-                    out_f.write(new_content)
+                atomic_write_text(f_path, new_content, encoding="utf-8", newline="")
                 fixed_files.append(sanitize_url_and_ips(f_path))
 
     result = {
@@ -114,9 +151,7 @@ def execute_license_header_auditor(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2, ensure_ascii=False)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -149,7 +184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Audited {res['total_files_audited']} files: {res['compliant_count']} compliant, {res['missing_header_count']} missing headers (fixed: {res['fixed_count']})")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

@@ -11,24 +11,33 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from developer_velocity_suite.tools._privacy import (
     SECRET_VALUE_RE,
+    atomic_write_text,
+    read_safe_input_bytes,
     sanitize_url_and_ips,
+    validate_safe_output_path,
 )
 
 _IMAGE_SECRET_KEY_RE = re.compile(
     r"(?i)(?:^|\s)(?:[A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET|API_?KEY|PRIVATE_?KEY|TOKEN|AUTH_?KEY)\s*(?:=|\s+)\S+"
 )
-_PIPE_SHELL_RE = re.compile(r"(?i)(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh|ash|python)\b")
+_PIPE_SHELL_RE = re.compile(
+    r"(?i)(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+|env\s+|/(?:usr/)?(?:local/)?bin/)?(?:sh|bash|zsh|ash|dash|ksh|pwsh|powershell|python\d*(?:\.\d+)?)\b"
+)
 _TLS_BYPASS_RE = re.compile(
-    r"(?i)(?:pip\d?\b[^\n]*--trusted-host|\bcurl\b[^\n]*(?:\s-k\b|--insecure\b)|\bwget\b[^\n]*--no-check-certificate\b)"
+    r"(?i)(?:pip\d?\b[^\n]*--trusted-host|\bcurl\b[^\n]*(?:\s-k\b|--insecure\b)|\bwget\b[^\n]*--no-check-certificate\b|\bapt-get\b[^\n]*--allow-unauthenticated\b|\bapk\s+add\b[^\n]*--allow-untrusted\b|\bgit\b[^\n]*http\.sslVerify\s*=\s*[\"']?(?:false|0|no)[\"']?\b|\bnpm\b[^\n]*(?:strict-ssl\s*(?:=|\s+)\s*[\"']?false[\"']?\b))"
 )
 _ENV_TLS_DISABLE_RE = re.compile(
-    r"(?i)\b(?:NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*0|PYTHONHTTPSVERIFY\s*=\s*0|GIT_SSL_NO_VERIFY\s*=\s*(?:1|true|yes))\b"
+    r"(?i)(?:\b(?:NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*[\"']?0[\"']?|PYTHONHTTPSVERIFY\s*=\s*[\"']?0[\"']?|GIT_SSL_NO_VERIFY\s*=\s*[\"']?(?:1|true|yes)[\"']?|NPM_CONFIG_STRICT_SSL\s*=\s*[\"']?(?:0|false|no)[\"']?|PIP_TRUSTED_HOST\s*=\s*[\"']?\S+[\"']?)|\b(?:SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE)\s*=\s*(?:\"\"|''|(?:\s|$)))"
 )
-_CHMOD_WORLD_RE = re.compile(r"(?i)\bchmod\b[^\n]*(?:\b0?777\b|a\+rwx)")
+_IMDS_SSRF_RE = re.compile(
+    r"(?i)(?:(?<![\d.])(?:169\.254\.169\.254|168\.63\.129\.16|192\.0\.0\.192|100\.100\.100\.200)(?![\d.])|(?:fd00:ec2::254|::ffff:169\.254\.169\.254)|\bmetadata\.(?:google\.internal|azure\.internal|tencentyun\.com)\b)"
+)
+_CHMOD_WORLD_RE = re.compile(r"(?i)\bchmod\b[^\n]*(?:\b0?777\b|a\+rwx|\b[246][0-7]{3}\b|[ug]*\+s\b)")
+_COPY_UNSAFE_CHMOD_RE = re.compile(r"(?i)--chmod\s*=\s*(?:0?777\b|[246][0-7]{3}\b)")
 _SENSITIVE_COPY_RE = re.compile(
-    r"(?i)(?:^|\s)(?:\.env(?:\.\w+)?|id_(?:rsa|dsa|ecdsa|ed25519)|\.aws[\\/]credentials|\.docker[\\/]config\.json|\.ssh[\\/]|kubeconfig|[^/\s]+\.(?:pem|pfx|p12|key)|\.npmrc|\.pypirc|credentials\.json)(?:\s|$)"
+    r"(?i)(?:^|\s)(?:\.env(?:\.\w+)?|id_(?:rsa|dsa|ecdsa|ed25519)|\.aws[\\/]credentials|\.docker[\\/]config\.json|\.ssh[\\/]|kubeconfig|[^/\s]+\.(?:pem|pfx|p12|p8|jks|key)|\.npmrc|\.pypirc|\.git-credentials|credentials\.json)(?:\s|$)"
 )
-_RISKY_EXPOSE_PORTS = {"22": "SSH", "23": "Telnet", "2375": "Unencrypted Docker Daemon"}
+_RISKY_EXPOSE_PORTS = {"22": "SSH", "23": "Telnet", "2375": "Unencrypted Docker Daemon", "3389": "RDP", "5900": "VNC"}
 
 
 def _iter_merged_instructions(lines: List[str]) -> List[Tuple[int, str]]:
@@ -73,8 +82,10 @@ def _lint_dockerfile_lines(lines: List[str]) -> List[Dict[str, Any]]:
         instruction = parts[0].upper()
 
         if instruction == "FROM":
-            image_part = parts[1] if len(parts) > 1 else ""
-            if "@" not in image_part and (":" not in image_part or image_part.endswith(":latest")):
+            has_user_instruction = False
+            last_user = None
+            image_part = next((tok for tok in parts[1:] if not tok.startswith("--")), "")
+            if image_part.lower() != "scratch" and "@" not in image_part and (":" not in image_part or image_part.endswith(":latest")):
                 issues.append({
                     "line": idx,
                     "rule": "DL3006",
@@ -114,6 +125,13 @@ def _lint_dockerfile_lines(lines: List[str]) -> List[Dict[str, Any]]:
                     "rule": "SEC002",
                     "severity": "ERROR",
                     "message": f"TLS verification globally disabled via {instruction}; keep certificate checks enabled.",
+                })
+            if _IMDS_SSRF_RE.search(clean):
+                issues.append({
+                    "line": idx,
+                    "rule": "SEC006",
+                    "severity": "ERROR",
+                    "message": f"Cloud metadata/IMDS endpoint detected in {instruction}; remove cloud instance metadata references from build config.",
                 })
 
         if instruction == "RUN":
@@ -166,8 +184,32 @@ def _lint_dockerfile_lines(lines: List[str]) -> List[Dict[str, Any]]:
                     "severity": "WARNING",
                     "message": "World-writable chmod 777/a+rwx permissions violate least privilege inside container.",
                 })
+            if _IMDS_SSRF_RE.search(clean):
+                issues.append({
+                    "line": idx,
+                    "rule": "SEC006",
+                    "severity": "ERROR",
+                    "message": "Cloud metadata/IMDS endpoint accessed in container RUN step (SSRF/credential exposure risk).",
+                })
 
-        if instruction == "ADD" and not ("://" in clean or ".tar" in clean):
+        if instruction == "ADD" and _IMDS_SSRF_RE.search(clean):
+            issues.append({
+                "line": idx,
+                "rule": "SEC006",
+                "severity": "ERROR",
+                "message": "Cloud metadata/IMDS endpoint referenced in ADD instruction (SSRF risk).",
+            })
+
+        if instruction == "ADD" and re.match(r"(?i)^ADD\s+http://", clean):
+            issues.append({
+                "line": idx,
+                "rule": "SEC002",
+                "severity": "ERROR",
+                "message": "Plaintext HTTP remote ADD instruction lacks transport encryption (use HTTPS or verified checksum).",
+            })
+        elif instruction == "ADD" and not (
+            "://" in clean or any(arch in clean.lower() for arch in (".tar", ".tgz", ".txz", ".tbz"))
+        ):
             issues.append({
                 "line": idx,
                 "rule": "DL3020",
@@ -181,6 +223,13 @@ def _lint_dockerfile_lines(lines: List[str]) -> List[Dict[str, Any]]:
                 "rule": "SEC005",
                 "severity": "ERROR",
                 "message": "Sensitive credential/key artifact copied into image layer; mount via secrets at runtime.",
+            })
+        if instruction in ("COPY", "ADD") and _COPY_UNSAFE_CHMOD_RE.search(clean):
+            issues.append({
+                "line": idx,
+                "rule": "SEC003",
+                "severity": "WARNING",
+                "message": "Overly permissive or setuid/setgid --chmod mode on COPY/ADD violates container least privilege.",
             })
 
         if instruction in ("CMD", "ENTRYPOINT"):
@@ -224,11 +273,12 @@ def execute_dockerfile_linter(
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute static linting analysis on a target Dockerfile."""
-    if not os.path.isfile(dockerfile_path):
-        raise FileNotFoundError(f"Dockerfile not found: {dockerfile_path}")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
 
-    with open(dockerfile_path, "r", encoding="utf-8", errors="replace") as f:
-        lines = f.readlines()
+    lines = read_safe_input_bytes(dockerfile_path, field_name="dockerfile_path").decode(
+        "utf-8-sig", errors="replace"
+    ).splitlines(keepends=True)
 
     issues = _lint_dockerfile_lines(lines)
 
@@ -250,9 +300,7 @@ def execute_dockerfile_linter(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2, ensure_ascii=False)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -282,7 +330,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  Line {iss['line']} [{iss['severity']} - {iss['rule']}]: {iss['message']}")
         return 0 if res["errors_count"] == 0 else 1
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

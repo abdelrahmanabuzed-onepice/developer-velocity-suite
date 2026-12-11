@@ -7,6 +7,15 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+from developer_velocity_suite.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    read_safe_input_bytes,
+    sanitize_url_and_ips,
+    validate_safe_output_path,
+)
+
 SEMVER_REGEX = re.compile(
     r"^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)(?:-(?P<prerelease>[0-9A-Za-z.-]+))?(?:\+(?P<build>[0-9A-Za-z.-]+))?$"
 )
@@ -51,14 +60,31 @@ def execute_semantic_version_bumper(
     Returns:
         Structured dictionary reporting previous and updated version numbers.
     """
+    if not isinstance(bump_type, str) or has_control_chars(bump_type):
+        raise ValueError("Invalid bump_type.")
+    if current_version is not None and (not isinstance(current_version, str) or has_control_chars(current_version)):
+        raise ValueError("Invalid current_version.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+
     version_found = current_version
     file_content = ""
 
-    if file_path and os.path.isfile(file_path):
-        with open(file_path, "r", encoding="utf-8") as f:
-            file_content = f.read()
+    if file_path is not None:
+        if not isinstance(file_path, str) or not file_path.strip() or has_control_chars(file_path):
+            raise ValueError("Invalid empty or control-character file_path.")
+        if has_symlink_or_reparse_ancestor(file_path):
+            raise ValueError(sanitize_url_and_ips(f"Refusing symlink/reparse file_path: {file_path}"))
+        if not current_version and not os.path.isfile(file_path):
+            raise FileNotFoundError(sanitize_url_and_ips(f"Manifest file not found: {file_path}"))
 
-        match = re.search(r'(?:version\s*=\s*|["\']version["\']\s*:\s*)["\']([0-9]+\.[0-9]+\.[0-9]+)["\']', file_content)
+    if file_path and os.path.isfile(file_path):
+        file_content = read_safe_input_bytes(file_path, field_name="file_path").decode("utf-8-sig")
+
+        match = re.search(
+            r'(?<![A-Za-z0-9_.-])(?:version\s*=\s*|["\']version["\']\s*:\s*)["\']([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)["\']',
+            file_content,
+        )
         if match:
             version_found = match.group(1).strip()
 
@@ -69,11 +95,12 @@ def execute_semantic_version_bumper(
 
     updated_file = False
     if apply_update and file_path and file_content:
-        # Match pattern with clean group capture
-        pattern = re.compile(r'((?:version\s*=\s*|["\']version["\']\s*:\s*)["\'])' + re.escape(version_found) + r'(["\'])')
+        # Match standalone version field with boundary guard (ignoring minversion / python_version)
+        pattern = re.compile(
+            r'(?<![A-Za-z0-9_.-])((?:version\s*=\s*|["\']version["\']\s*:\s*)["\'])' + re.escape(version_found) + r'(["\'])'
+        )
         new_content = pattern.sub(r"\g<1>" + new_version + r"\g<2>", file_content, count=1)
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(new_content)
+        atomic_write_text(file_path, new_content, encoding="utf-8", newline="")
         updated_file = True
 
     result = {
@@ -82,13 +109,11 @@ def execute_semantic_version_bumper(
         "previous_version": version_found,
         "new_version": new_version,
         "file_updated": updated_file,
-        "file_path": file_path,
+        "file_path": sanitize_url_and_ips(file_path) if file_path else None,
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -127,7 +152,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"SemVer {res['bump_type'].upper()} bump: {res['previous_version']} -> {res['new_version']} (File updated: {res['file_updated']})")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

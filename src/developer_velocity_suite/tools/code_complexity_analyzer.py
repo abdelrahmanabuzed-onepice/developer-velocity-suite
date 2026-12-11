@@ -1,11 +1,25 @@
 """Python source code metrics, SLOC profiler, and cyclomatic complexity analyzer."""
 
+from __future__ import annotations
+
 import argparse
 import ast
 import json
 import os
+import stat
 import sys
 from typing import Any, Dict, List, Optional
+
+from developer_velocity_suite.tools._privacy import (
+    _MAX_DEV_FILE_BYTES,
+    atomic_write_text,
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    read_safe_input_bytes,
+    sanitize_url_and_ips,
+    validate_safe_output_path,
+)
 
 
 class ComplexityVisitor(ast.NodeVisitor):
@@ -63,11 +77,23 @@ class ComplexityVisitor(ast.NodeVisitor):
         self.complexity += len(node.values) - 1
         self.generic_visit(node)
 
+    def visit_IfExp(self, node: ast.IfExp):
+        self.complexity += 1
+        self.generic_visit(node)
+
+    def visit_comprehension(self, node: ast.comprehension):
+        self.complexity += len(node.ifs)
+        self.generic_visit(node)
+
+    def visit_match_case(self, node: Any):
+        self.complexity += 1
+        self.generic_visit(node)
+
 
 def _analyze_file(file_path: str) -> Dict[str, Any]:
     """Calculate SLOC, comments, blanks, and cyclomatic complexity for a Python source file."""
-    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-        lines = f.readlines()
+    source_text = read_safe_input_bytes(file_path, field_name="file_path").decode("utf-8", errors="replace")
+    lines = source_text.splitlines(keepends=True)
 
     total_lines = len(lines)
     blank_lines = 0
@@ -98,7 +124,7 @@ def _analyze_file(file_path: str) -> Dict[str, Any]:
         functions = []
 
     return {
-        "file": file_path,
+        "file": sanitize_url_and_ips(file_path),
         "total_lines": total_lines,
         "source_lines_of_code": code_lines,
         "comment_lines": comment_lines,
@@ -110,33 +136,47 @@ def _analyze_file(file_path: str) -> Dict[str, Any]:
     }
 
 
+_SKIP_DIRS = frozenset({"__pycache__", ".git", "venv", ".venv", ".pytest_cache", "node_modules", "build", "dist"})
+
+
+_is_reparse_or_symlink = is_symlink_or_reparse
+
+
 def execute_code_complexity_analyzer(
     target_path: str,
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Analyze code complexity metrics across single files or repository directory trees.
-
-    Args:
-        target_path: Python file or directory containing Python files.
-        output_path: Optional destination to write JSON complexity metrics report.
-
-    Returns:
-        Structured dictionary reporting SLOC and complexity metrics.
-    """
+    """Analyze code complexity metrics across single files or repository directory trees."""
+    if not isinstance(target_path, str) or not target_path.strip() or has_control_chars(target_path):
+        raise ValueError("Invalid empty or control-character target_path.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
     target_path = os.path.abspath(target_path)
+    if _is_reparse_or_symlink(target_path) or has_symlink_or_reparse_ancestor(target_path):
+        raise ValueError(sanitize_url_and_ips(f"Refusing symlink/reparse target_path: {target_path}"))
     py_files: List[str] = []
 
     if os.path.isfile(target_path):
         py_files.append(target_path)
     elif os.path.isdir(target_path):
-        for root, _, files in os.walk(target_path):
-            if any(p in root for p in ("__pycache__", ".git", "venv", ".pytest_cache")):
-                continue
-            for f in files:
-                if f.endswith(".py"):
-                    py_files.append(os.path.join(root, f))
+        for root, dirs, files in os.walk(target_path, followlinks=False):
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if d not in _SKIP_DIRS and not _is_reparse_or_symlink(os.path.join(root, d))
+            ]
+            for f in sorted(files):
+                fpath = os.path.join(root, f)
+                if not f.endswith(".py") or _is_reparse_or_symlink(fpath):
+                    continue
+                try:
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                st_mode = getattr(st, "st_mode", 0)
+                if (not st_mode or stat.S_ISREG(st_mode)) and getattr(st, "st_size", 0) <= _MAX_DEV_FILE_BYTES:
+                    py_files.append(fpath)
     else:
-        raise FileNotFoundError(f"Target not found: {target_path}")
+        raise FileNotFoundError(sanitize_url_and_ips(f"Target not found: {target_path}"))
 
     file_reports: List[Dict[str, Any]] = []
     total_sloc = 0
@@ -152,7 +192,7 @@ def execute_code_complexity_analyzer(
 
     result = {
         "status": "success",
-        "target_path": target_path,
+        "target_path": sanitize_url_and_ips(target_path),
         "files_analyzed": len(py_files),
         "total_sloc": total_sloc,
         "total_comments": total_comments,
@@ -161,9 +201,7 @@ def execute_code_complexity_analyzer(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -190,7 +228,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Analyzed {res['files_analyzed']} Python files: {res['total_sloc']} SLOC, {res['total_functions']} functions, {res['total_comments']} comments")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

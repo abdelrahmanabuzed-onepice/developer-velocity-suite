@@ -10,7 +10,13 @@ import sys
 from collections import Counter
 from typing import Any, Dict, List, Optional
 
-from developer_velocity_suite.tools._privacy import sanitize_url_and_ips
+from developer_velocity_suite.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    sanitize_url_and_ips,
+    validate_safe_output_path,
+)
 
 
 def execute_git_repo_activity_analyzer(
@@ -28,7 +34,16 @@ def execute_git_repo_activity_analyzer(
     Returns:
         Structured dictionary summarizing commit curves and file hotspots.
     """
+    if isinstance(max_commits, bool) or not isinstance(max_commits, int) or max_commits < 1:
+        raise ValueError("max_commits must be a positive integer.")
+    if not isinstance(repo_path, str) or not repo_path.strip() or has_control_chars(repo_path):
+        raise ValueError("Invalid empty or control-character repo_path.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+
     repo_path = os.path.abspath(repo_path)
+    if has_symlink_or_reparse_ancestor(repo_path):
+        raise ValueError(sanitize_url_and_ips(f"Refusing symlink/reparse repo_path: {repo_path}"))
     git_dir = os.path.join(repo_path, ".git")
     safe_repo = sanitize_url_and_ips(repo_path)
     if not os.path.isdir(git_dir):
@@ -52,6 +67,7 @@ def execute_git_repo_activity_analyzer(
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=15,
             check=True,
         )
         lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
@@ -83,6 +99,7 @@ def execute_git_repo_activity_analyzer(
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=15,
             check=True,
         )
         for f in proc_churn.stdout.splitlines():
@@ -107,9 +124,7 @@ def execute_git_repo_activity_analyzer(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2, ensure_ascii=False)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -138,7 +153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Analyzed {res['commits_analyzed']} commits across {res['unique_authors_count']} authors in {res['repo_path']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

@@ -1,11 +1,20 @@
 """Standard 5-field cron schedule validator and human-readable English translator."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
 import sys
 from typing import Any, Dict, List, Optional
+
+from developer_velocity_suite.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    sanitize_url_and_ips,
+    validate_safe_output_path,
+)
 
 MONTH_NAMES = {
     1: "January", 2: "February", 3: "March", 4: "April", 5: "May", 6: "June",
@@ -30,6 +39,9 @@ def _describe_field(val: str, unit: str, names_map: Optional[Dict[int, str]] = N
             named_parts = [names_map.get(int(p), p) if p.isdigit() else p for p in parts]
             return f"at {unit}s " + ", ".join(named_parts)
         return f"at {unit}s {', '.join(parts)}"
+    if "/" in val and "-" in val:
+        range_part, step = val.split("/", 1)
+        return f"every {step} {unit}s {_describe_field(range_part, unit, names_map)}"
     if "-" in val:
         start, end = val.split("-", 1)
         if names_map and start.isdigit() and end.isdigit():
@@ -45,11 +57,17 @@ def _validate_cron_field(val: str, min_v: int, max_v: int) -> bool:
     """Check if cron field component conforms to numeric boundaries."""
     if val == "*":
         return True
-    if val.startswith("*/"):
-        step = val[2:]
-        return step.isdigit() and int(step) > 0
     if "," in val:
         return all(_validate_cron_field(p, min_v, max_v) for p in val.split(","))
+    if "/" in val:
+        range_part, step = val.split("/", 1)
+        if not (step.isdigit() and 1 <= int(step) <= max(1, max_v)):
+            return False
+        if range_part == "*":
+            return True
+        if "-" in range_part:
+            return _validate_cron_field(range_part, min_v, max_v)
+        return False
     if "-" in val:
         parts = val.split("-", 1)
         return parts[0].isdigit() and parts[1].isdigit() and min_v <= int(parts[0]) <= int(parts[1]) <= max_v
@@ -71,12 +89,23 @@ def execute_cron_expression_explainer(
     Returns:
         Structured dictionary reporting validation status and human explanation.
     """
-    fields = cron_expression.strip().split()
+    if not isinstance(cron_expression, str) or has_control_chars(cron_expression):
+        return {
+            "status": "failed",
+            "valid": False,
+            "expression": "",
+            "error": "Cron expression must be a clean string without control characters.",
+            "explanation": None,
+        }
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+    expr_clean = cron_expression.strip()
+    fields = expr_clean.split()
     if len(fields) != 5:
         return {
             "status": "failed",
             "valid": False,
-            "expression": cron_expression,
+            "expression": expr_clean,
             "error": f"Invalid field count ({len(fields)} fields). Standard cron requires exactly 5 fields.",
             "explanation": None,
         }
@@ -113,13 +142,13 @@ def execute_cron_expression_explainer(
     desc_mon = _describe_field(month, "month", MONTH_NAMES)
     desc_dow = _describe_field(day_of_week, "day of week", DAY_NAMES)
 
-    if cron_expression == "* * * * *":
+    if expr_clean == "* * * * *":
         explanation = "Runs every single minute."
-    elif cron_expression == "0 * * * *":
+    elif expr_clean == "0 * * * *":
         explanation = "Runs at minute 0 of every hour."
-    elif cron_expression == "0 0 * * *":
+    elif expr_clean == "0 0 * * *":
         explanation = "Runs once daily at midnight (00:00)."
-    elif cron_expression == "0 0 * * 0":
+    elif expr_clean == "0 0 * * 0":
         explanation = "Runs once weekly on Sunday at midnight (00:00)."
     else:
         explanation = f"Runs {desc_min}, {desc_hour}, {desc_dom}, {desc_mon}, and {desc_dow}."
@@ -127,7 +156,7 @@ def execute_cron_expression_explainer(
     result = {
         "status": "success",
         "valid": True,
-        "expression": cron_expression,
+        "expression": expr_clean,
         "fields": {
             "minute": minute,
             "hour": hour,
@@ -139,9 +168,7 @@ def execute_cron_expression_explainer(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -172,7 +199,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Invalid cron string: {res.get('error')}")
             return 1
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

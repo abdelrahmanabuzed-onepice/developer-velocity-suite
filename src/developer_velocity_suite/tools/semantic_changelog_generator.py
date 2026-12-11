@@ -1,12 +1,22 @@
 """Conventional commit parser and structured markdown changelog generator."""
 
+from __future__ import annotations
+
 import argparse
-import json
 import os
 import re
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional
+
+from developer_velocity_suite.tools._privacy import (
+    atomic_write_text,
+    has_control_chars,
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    sanitize_url_and_ips,
+    validate_safe_output_path,
+)
 
 # Standard conventional commit regex
 # Format: <type>(<scope>): <subject>
@@ -29,12 +39,12 @@ SECTION_MAPPING = {
 
 
 def _parse_commits(commit_messages: List[str]) -> Dict[str, List[Dict[str, str]]]:
-    """Categorize commit lines by conventional commit types."""
+    """Categorize commit lines by conventional commit types and scrub accidental secrets/IPs."""
     categorized: Dict[str, List[Dict[str, str]]] = {section: [] for section in SECTION_MAPPING.values()}
     categorized["Breaking Changes"] = []
 
     for msg in commit_messages:
-        msg = msg.strip()
+        msg = sanitize_url_and_ips(msg.strip())
         if not msg:
             continue
         match = CONVENTIONAL_REGEX.match(msg)
@@ -72,28 +82,40 @@ def execute_semantic_changelog_generator(
     version_tag: str = "v1.0.0",
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Generate Markdown changelog structured by conventional commit categories.
+    """Generate Markdown changelog structured by conventional commit categories."""
+    if not isinstance(version_tag, str) or not version_tag.strip() or has_control_chars(version_tag):
+        raise ValueError("Invalid empty or control-character version_tag.")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
 
-    Args:
-        repo_path: Path to git repository to extract recent commits from.
-        commit_list: Explicit list of commit messages.
-        version_tag: Version header tag (e.g. 'v1.0.0').
-        output_path: Optional destination file for CHANGELOG.md.
-
-    Returns:
-        Structured dictionary summarizing parsed commits and generated changelog markdown.
-    """
     commits: List[str] = []
 
-    if commit_list:
-        commits = commit_list
-    elif repo_path and os.path.isdir(os.path.join(repo_path, ".git")):
+    if commit_list is not None:
+        if not isinstance(commit_list, (list, tuple)):
+            raise ValueError("commit_list must be a list or tuple of commit message strings.")
+        commits = [c for c in commit_list if isinstance(c, str)]
+    elif repo_path is not None:
+        if not isinstance(repo_path, str) or not repo_path.strip() or has_control_chars(repo_path):
+            raise ValueError("Invalid empty or control-character repo_path.")
+        if is_symlink_or_reparse(repo_path) or has_symlink_or_reparse_ancestor(repo_path):
+            raise ValueError(sanitize_url_and_ips(f"Refusing symlink/reparse repo_path: {repo_path}"))
+        if not os.path.isdir(os.path.join(repo_path, ".git")):
+            raise ValueError("Must provide either repo_path with .git or commit_list.")
         cmd = ["git", "log", "-n50", "--pretty=format:%s"]
         try:
-            proc = subprocess.run(cmd, cwd=repo_path, capture_output=True, text=True, check=True)
+            proc = subprocess.run(
+                cmd,
+                cwd=repo_path,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=True,
+            )
             commits = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         except Exception as ex:
-            raise RuntimeError(f"Git log failed: {ex}")
+            raise RuntimeError(sanitize_url_and_ips(f"Git log failed: {ex}"))
     else:
         raise ValueError("Must provide either repo_path with .git or commit_list.")
 
@@ -101,7 +123,7 @@ def execute_semantic_changelog_generator(
 
     # Format Markdown
     md_lines = [
-        f"# Changelog",
+        "# Changelog",
         "",
         f"## [{version_tag}]",
         "",
@@ -127,9 +149,7 @@ def execute_semantic_changelog_generator(
     changelog_markdown = "\n".join(md_lines)
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, "w", encoding="utf-8") as out_f:
-            out_f.write(changelog_markdown)
+        atomic_write_text(output_path, changelog_markdown, encoding="utf-8")
 
     return {
         "status": "success",
@@ -137,7 +157,7 @@ def execute_semantic_changelog_generator(
         "total_commits": len(commits),
         "sections": list(parsed_sections.keys()),
         "changelog_markdown": changelog_markdown,
-        "output_path": output_path,
+        "output_path": sanitize_url_and_ips(output_path) if output_path else None,
     }
 
 
@@ -166,7 +186,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(res["changelog_markdown"])
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

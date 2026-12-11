@@ -5,13 +5,19 @@ from __future__ import annotations
 import argparse
 import http.server
 import json
+import math
 import os
 import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from developer_velocity_suite.tools._privacy import sanitize_url_and_ips
+from developer_velocity_suite.tools._privacy import (
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    read_safe_input_bytes,
+    sanitize_url_and_ips,
+)
 
 
 class MockRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -49,21 +55,31 @@ class MockRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self._send_security_headers()
             self.end_headers()
-            self.wfile.write(json.dumps({"error": "Route not configured", "path": path}).encode("utf-8"))
+            self.wfile.write(json.dumps({"error": "Route not configured", "path": path}, ensure_ascii=False).encode("utf-8"))
             return
 
-        latency = route.get("latency_ms", self.default_latency_ms)
-        if latency > 0:
+        raw_latency = route.get("latency_ms", self.default_latency_ms)
+        try:
+            latency = 0.0 if isinstance(raw_latency, bool) else float(raw_latency)
+        except (TypeError, ValueError):
+            latency = 0.0
+        if math.isfinite(latency) and 0 < latency <= 10000:
             time.sleep(latency / 1000.0)
 
-        status_code = int(route.get("status", 200))
+        raw_status = route.get("status", 200)
+        try:
+            status_code = 500 if isinstance(raw_status, bool) else int(raw_status)
+        except (TypeError, ValueError):
+            status_code = 500
+        if not (100 <= status_code <= 599):
+            status_code = 500
         payload = route.get("response", {"status": "ok"})
 
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self._send_security_headers()
         self.end_headers()
-        self.wfile.write(json.dumps(payload).encode("utf-8"))
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
     def log_message(self, format, *args):
         # Silence default stderr logging during automated runs
@@ -78,12 +94,34 @@ def execute_api_mock_server(
     run_duration_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Configure and start local HTTP mock server bound safely to 127.0.0.1."""
-    if isinstance(port, bool) or not (0 <= int(port) <= 65535):
+    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
         return {
             "status": "error",
             "host": "127.0.0.1",
             "port": port,
-            "error": f"Invalid TCP port {port!r}; must be 0..65535.",
+            "error": f"Invalid TCP port {port!r}; must be an integer 0..65535.",
+            "running": False,
+        }
+
+    if isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)) or not math.isfinite(latency_ms) or latency_ms < 0:
+        return {
+            "status": "error",
+            "host": "127.0.0.1",
+            "port": int(port),
+            "error": "latency_ms must be a non-negative finite number.",
+            "running": False,
+        }
+    if run_duration_sec is not None and (
+        isinstance(run_duration_sec, bool)
+        or not isinstance(run_duration_sec, (int, float))
+        or not math.isfinite(run_duration_sec)
+        or run_duration_sec < 0
+    ):
+        return {
+            "status": "error",
+            "host": "127.0.0.1",
+            "port": int(port),
+            "error": "run_duration_sec must be a non-negative finite number.",
             "running": False,
         }
 
@@ -92,11 +130,24 @@ def execute_api_mock_server(
         "/api/v1/users": {"status": 200, "response": [{"id": 1, "username": "admin"}, {"id": 2, "username": "dev"}]},
     }
 
-    if routes_json:
+    if routes_json is not None:
+        if not isinstance(routes_json, str):
+            return {
+                "status": "error",
+                "host": "127.0.0.1",
+                "port": int(port),
+                "error": "routes_json must be a JSON string or file path.",
+                "running": False,
+            }
         try:
-            if os.path.isfile(routes_json):
-                with open(routes_json, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
+            stripped_routes = routes_json.strip()
+            if not stripped_routes:
+                loaded = {}
+            elif stripped_routes.startswith("{"):
+                loaded = json.loads(routes_json)
+            elif os.path.lexists(routes_json) or has_symlink_or_reparse_ancestor(routes_json):
+                raw_routes = read_safe_input_bytes(routes_json, field_name="routes_json").decode("utf-8-sig")
+                loaded = json.loads(raw_routes)
             else:
                 loaded = json.loads(routes_json)
         except (OSError, ValueError) as exc:
@@ -107,12 +158,12 @@ def execute_api_mock_server(
                 "error": sanitize_url_and_ips(f"Invalid routes JSON: {exc}"),
                 "running": False,
             }
-        if not isinstance(loaded, dict):
+        if not isinstance(loaded, dict) or not all(isinstance(k, str) and isinstance(v, dict) for k, v in loaded.items()):
             return {
                 "status": "error",
                 "host": "127.0.0.1",
                 "port": int(port),
-                "error": "Routes configuration must be a JSON object mapping paths to responses.",
+                "error": "Routes configuration must be a JSON object mapping string paths to route-spec objects.",
                 "running": False,
             }
         configured_routes.update(loaded)
@@ -140,21 +191,23 @@ def execute_api_mock_server(
 
     bound_port = int(httpd.server_address[1])
 
-    if run_daemon or run_duration_sec:
+    if run_daemon or run_duration_sec is not None:
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
 
-        if run_duration_sec:
-            time.sleep(run_duration_sec)
+        if run_duration_sec is not None:
+            if run_duration_sec > 0:
+                time.sleep(run_duration_sec)
             httpd.shutdown()
             httpd.server_close()
+            thread.join(timeout=1.0)
 
         return {
             "status": "success",
             "host": "127.0.0.1",
             "port": bound_port,
             "daemon": True,
-            "running": True if not run_duration_sec else False,
+            "running": run_duration_sec is None,
             "routes_count": len(configured_routes),
             "routes": list(configured_routes.keys()),
         }
@@ -193,12 +246,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             port=args.port,
             routes_json=args.routes,
             latency_ms=args.latency,
-            run_duration_sec=args.duration or 0.1,
+            run_duration_sec=args.duration if args.duration is not None else 0.1,
         )
+        if res.get("status") != "success":
+            sys.stderr.write(f"Error: {sanitize_url_and_ips(str(res.get('error', 'Mock server failed')))}\n")
+            return 1
         print(f"Mock server initialized on http://{res['host']}:{res['port']} with {res['routes_count']} routes")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 

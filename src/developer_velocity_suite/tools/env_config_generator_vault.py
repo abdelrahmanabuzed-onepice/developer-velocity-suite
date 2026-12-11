@@ -12,15 +12,23 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from developer_velocity_suite.tools._privacy import (
     SECRET_VALUE_RE,
+    atomic_write_text,
+    contains_embedded_secret,
+    has_symlink_or_reparse_ancestor,
+    read_safe_input_bytes,
     sanitize_url_and_ips,
+    validate_safe_output_path,
 )
 
 SENSITIVE_KEY_PATTERNS = [
     r"secret",
     r"password",
+    r"passwd",
     r"token",
     r"api[_-]?key",
     r"private[_-]?key",
+    r"signing[_-]?key",
+    r"encryption[_-]?key",
     r"auth",
     r"credentials",
 ]
@@ -29,19 +37,35 @@ SENSITIVE_KEY_PATTERNS = [
 def _parse_env_file(path: str) -> List[Tuple[str, str, Optional[str]]]:
     """Parse .env file returning list of (key, value, comment), stripping optional shell 'export ' prefix."""
     items: List[Tuple[str, str, Optional[str]]] = []
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
+    text = read_safe_input_bytes(path, field_name="env_path").decode("utf-8-sig", errors="replace")
+    for line in text.splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
             if stripped.lower().startswith("export "):
                 stripped = stripped[7:].strip()
             if "=" in stripped:
-                k, v = stripped.split("=", 1)
+                k, raw_v = stripped.split("=", 1)
                 k = k.strip()
-                v = v.strip().strip("'\"")
+                raw_v = raw_v.strip()
+                if len(raw_v) >= 2 and raw_v[0] in ("'", '"'):
+                    quote_ch = raw_v[0]
+                    q_match = re.match(
+                        r'^"((?:\\.|[^"\\])*)"' if quote_ch == '"' else r"^'((?:\\.|[^'\\])*)'",
+                        raw_v,
+                    )
+                    if q_match:
+                        v = q_match.group(1).replace(f"\\{quote_ch}", quote_ch)
+                    else:
+                        v = raw_v.strip("'\"")
+                else:
+                    # Strip unquoted inline ' # comment' while preserving URL fragments (#anchor)
+                    v = re.split(r"\s+#", raw_v, maxsplit=1)[0].strip()
                 items.append((k, v, None))
     return items
+
+
+_is_reparse_or_symlink = has_symlink_or_reparse_ancestor
 
 
 def execute_env_config_generator_vault(
@@ -52,17 +76,24 @@ def execute_env_config_generator_vault(
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Audit environment file for hardcoded secrets and generate sanitized templates."""
-    if generate_crypto_token and (token_bytes < 16 or token_bytes > 256):
+    if generate_crypto_token and (
+        isinstance(token_bytes, bool) or not isinstance(token_bytes, int) or token_bytes < 16 or token_bytes > 256
+    ):
         raise ValueError("token_bytes must be between 16 and 256 bytes for cryptographic security.")
 
     entries: List[Tuple[str, str, bool]] = []
     suspicious_secrets: List[Dict[str, str]] = []
 
-    if env_path and os.path.isfile(env_path):
+    if generate_example_path is not None:
+        validate_safe_output_path(generate_example_path, field_name="generate_example_path")
+    if output_path is not None:
+        validate_safe_output_path(output_path, field_name="output_path")
+
+    if env_path:
         parsed = _parse_env_file(env_path)
         for k, v, _ in parsed:
             is_sensitive_key = any(re.search(pat, k, re.IGNORECASE) for pat in SENSITIVE_KEY_PATTERNS)
-            has_secret_val = bool(v and SECRET_VALUE_RE.search(v))
+            has_secret_val = bool(v and contains_embedded_secret(v))
             is_placeholder = v.lower().startswith(("your_", "change_", "changeme", "placeholder", "dummy", "<", "insert_", "replace_", "example_", "[redacted"))
             is_sensitive = (is_sensitive_key and not is_placeholder and bool(v)) or has_secret_val
 
@@ -88,9 +119,7 @@ def execute_env_config_generator_vault(
                 example_lines.append(f"{k}={sanitize_url_and_ips(v)}")
         generated_example_content = "\n".join(example_lines) + "\n"
 
-        os.makedirs(os.path.dirname(os.path.abspath(generate_example_path)) or ".", exist_ok=True)
-        with open(generate_example_path, "w", encoding="utf-8") as out_f:
-            out_f.write(generated_example_content)
+        atomic_write_text(generate_example_path, generated_example_content, encoding="utf-8")
 
     crypto_key_hex = secrets.token_hex(token_bytes) if generate_crypto_token else None
 
@@ -105,9 +134,7 @@ def execute_env_config_generator_vault(
     }
 
     if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
-        with open(output_path, mode="w", encoding="utf-8") as out_f:
-            json.dump(result, out_f, indent=2, ensure_ascii=False)
+        atomic_write_text(output_path, json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return result
 
@@ -144,7 +171,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Audited {res['variables_scanned']} variables in {res['env_path']}: {status_str}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.write(f"Error: {sanitize_url_and_ips(str(exc))}\n")
         return 1
 
 
